@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Family Cashbook • บัญชีรายรับ-รายจ่ายประจำบ้าน</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Fonts: Prompt, Plus Jakarta Sans & Sarabun -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Prompt:wght@300;400;500;600;700&family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet">
+    <!-- Font Awesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+    <script>
+        // ลิงก์ Google Sheets สำหรับบัญชีนี้ (ฝังไว้หลังบ้าน)
+        const GOOGLE_SHEET_URL = 'https://docs.google.com/spreadsheets/d/1AGaLYCS7naK5njbNO0Q_yqhC46xk1KQn4ne8it9s-98/edit?gid=637807057#gid=637807057';
+        // Web App URL (ลงท้ายด้วย /exec) จาก Google Apps Script
+        const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxuy7CXYpagNofS1cFHZDwCnNAnakOg7im_4Hq61XusjTUt48Fc2zOKETeJLAGtb6UB/exec';
+
+        const STORAGE_KEY = 'family_cashbook_data_v1';
+        const STORAGE_MEMBER_KEY = 'family_cashbook_last_member';
+        const STORAGE_DEBT_KEY = 'family_cashbook_debts_v1';
+        const CATEGORIES = {
+            expense: ['ค่าอาหาร / กับข้าว', 'ค่าน้ำ-ค่าไฟ-เน็ต', 'ค่าของใช้ในบ้าน', 'ค่าผ่อนบ้าน / ค่าเช่า', 'ค่าเดินทาง / น้ำมัน', 'สุขภาพ / ยารักษาโรค', 'อื่นๆ (รายจ่าย)'],
+            income: ['เงินเดือน / ค่าจ้าง', 'เงินกองกลางบ้าน', 'รายได้เสริม / ค้าขาย', 'โบนัส / ดอกเบี้ย', 'อื่นๆ (รายรับ)']
+        };
+        const THAI_MONTHS = { '01':'มกราคม','02':'กุมภาพันธ์','03':'มีนาคม','04':'เมษายน','05':'พฤษภาคม','06':'มิถุนายน','07':'กรกฎาคม','08':'สิงหาคม','09':'กันยายน','10':'ตุลาคม','11':'พฤศจิกายน','12':'ธันวาคม' };
+        const THAI_SHORT = { '01':'ม.ค.','02':'ก.พ.','03':'มี.ค.','04':'เม.ย.','05':'พ.ค.','06':'มิ.ย.','07':'ก.ค.','08':'ส.ค.','09':'ก.ย.','10':'ต.ค.','11':'พ.ย.','12':'ธ.ค.' };
+
+        let records = [];
+        let debts = [];
+        let sheetsApiUrl = APPS_SCRIPT_URL;
+        let isSyncing = false;
+        let currentTypeFilter = 'ALL';
+        let currentDebtStatusFilter = 'ALL';
+        let chartInstance = null;
+        let pendingConfirm = null;
+
+        async function syncFromGoogleSheets() {
+            if (!sheetsApiUrl || isSyncing) return;
+            isSyncing = true;
+            try {
+                const sep = sheetsApiUrl.includes('?') ? '&' : '?';
+                const res = await fetch(`${sheetsApiUrl}${sep}t=${Date.now()}`, { method: 'GET' });
+                const result = await res.json();
+                if (result.status === 'ok') {
+                    if (Array.isArray(result.records)) {
+                        if (result.records.length === 0 && records.length > 0) {
+                            await pushAllToSheets();
+                        } else {
+                            records = result.records;
+                            localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+                        }
+                    }
+                    if (Array.isArray(result.debts)) {
+                        if (result.debts.length === 0 && debts.length > 0) {
+                            await pushAllToSheets();
+                        } else {
+                            debts = result.debts;
+                            localStorage.setItem(STORAGE_DEBT_KEY, JSON.stringify(debts));
+                        }
+                    }
+                    refreshApp();
+                    renderDebts();
+                }
+            } catch (err) {
+                console.warn('Background sync skipped:', err);
+            } finally {
+                isSyncing = false;
+            }
+        }
+
+        async function pushAllToSheets() {
+            if (!sheetsApiUrl) return;
+            try {
+                await fetch(sheetsApiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({ action: 'sync_all', records, debts })
+                });
+            } catch (err) {
+                console.warn('Background push skipped:', err);
+            }
+        }
+
+        window.addEventListener('DOMContentLoaded', async () => {
+            const entryDateEl = document.getElementById('entryDate');
+            if (entryDateEl) entryDateEl.value = getTodayISO();
+            const savedMember = localStorage.getItem(STORAGE_MEMBER_KEY);
+            const entryMemberEl = document.getElementById('entryMember');
+            if (savedMember && entryMemberEl) entryMemberEl.value = savedMember;
+            loadData();
+            loadDebts();
+            switchType('expense');
+            switchDebtType('owe');
+            refreshApp();
+            renderDebts();
+
+            document.addEventListener('click', (e) => {
+                const dd = document.getElementById('exportDropdown');
+                const btn = document.getElementById('exportMenuBtn');
+                if (dd && btn && !dd.contains(e.target) && !btn.contains(e.target)) dd.classList.add('hidden');
+            });
+
+            if (sheetsApiUrl) await syncFromGoogleSheets();
+        });
+
+        function loadData() {
+            try {
+                const raw = localStorage.getItem(STORAGE_KEY);
+                records = raw ? JSON.parse(raw) : [];
+            } catch (e) { records = []; }
+        }
+        function saveData() {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+            pushAllToSheets();
+        }
+        function loadDebts() {
+            try {
+                const raw = localStorage.getItem(STORAGE_DEBT_KEY);
+                debts = raw ? JSON.parse(raw) : [];
+            } catch (e) { debts = []; }
+        }
+        function saveDebts() {
+            localStorage.setItem(STORAGE_DEBT_KEY, JSON.stringify(debts));
+            pushAllToSheets();
+        }
+
+        window.switchPage = function(page) {
+            const entry = document.getElementById('pageEntryView');
+            const summary = document.getElementById('pageSummaryView');
+            const debt = document.getElementById('pageDebtView');
+            const navE = document.getElementById('navPageEntry');
+            const navS = document.getElementById('navPageSummary');
+            const navD = document.getElementById('navPageDebt');
+            const active = 'flex-1 sm:flex-initial px-4 sm:px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer bg-teal-600 text-white shadow-sm';
+            const inactive = 'flex-1 sm:flex-initial px-4 sm:px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer text-slate-600 hover:bg-slate-100';
+
+            entry.classList.add('hidden');
+            summary.classList.add('hidden');
+            debt.classList.add('hidden');
+            navE.className = inactive;
+            navS.className = inactive;
+            navD.className = inactive;
+
+            if (page === 'summary') {
+                summary.classList.remove('hidden');
+                navS.className = active;
+                refreshApp();
+            } else if (page === 'debt') {
+                debt.classList.remove('hidden');
+                navD.className = active;
+                renderDebts();
+            } else {
+                entry.classList.remove('hidden');
+                navE.className = active;
+            }
+        };
+
+        // --- Debt Functions ---
+        window.switchDebtType = function(type) {
+            const debtTypeEl = document.getElementById('debtType');
+            const tOwe = document.getElementById('tabDebtOwe');
+            const tOwed = document.getElementById('tabDebtOwed');
+            if (!debtTypeEl || !tOwe || !tOwed) return;
+
+            debtTypeEl.value = type;
+            if (type === 'owe') {
+                tOwe.className = 'py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer bg-white text-rose-600 shadow-sm';
+                tOwed.className = 'py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer text-slate-500 hover:text-slate-800';
+            } else {
+                tOwed.className = 'py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer bg-white text-emerald-600 shadow-sm';
+                tOwe.className = 'py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer text-slate-500 hover:text-slate-800';
+            }
+        };
+
+        window.handleDebtSubmit = function(e) {
+            e.preventDefault();
+            const editId = document.getElementById('debtEditId').value;
+            const type = document.getElementById('debtType').value;
+            const person = document.getElementById('debtPerson').value.trim();
+            const amount = parseFloat(document.getElementById('debtAmount').value);
+            const dueDate = document.getElementById('debtDueDate').value;
+            const title = document.getElementById('debtTitle').value.trim();
+            const note = document.getElementById('debtNote').value.trim();
+
+            if (!person || isNaN(amount) || amount <= 0 || !title) {
+                return showToast('กรุณากรอกข้อมูลหนี้สินให้ครบถ้วน', 'error');
+            }
+
+            if (editId) {
+                const idx = debts.findIndex(d => d.id === editId);
+                if (idx !== -1) {
+                    debts[idx] = { ...debts[idx], type, person, amount, dueDate, title, note };
+                }
+                showToast('แก้ไขรายการหนี้สินเรียบร้อย', 'success');
+            } else {
+                debts.push({ id: 'db_' + Date.now(), type, person, amount, dueDate, title, note, paid: false, createdAt: getTodayISO() });
+                showToast('บันทึกรายการหนี้สินเรียบร้อย', 'success');
+            }
+            saveDebts();
+            resetDebtForm();
+            renderDebts();
+        };
+
+        window.editDebt = function(id) {
+            const d = debts.find(x => x.id === id);
+            if (!d) return;
+            document.getElementById('debtEditId').value = d.id;
+            switchDebtType(d.type);
+            document.getElementById('debtPerson').value = d.person;
+            document.getElementById('debtAmount').value = d.amount;
+            document.getElementById('debtDueDate').value = d.dueDate || '';
+            document.getElementById('debtTitle').value = d.title;
+            document.getElementById('debtNote').value = d.note || '';
+            document.getElementById('debtFormTitle').innerHTML = `<span class="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center text-sm"><i class="fa-solid fa-pen"></i></span><span>แก้ไขรายการหนี้</span>`;
+            document.getElementById('debtSubmitBtnText').textContent = 'บันทึกการแก้ไขหนี้';
+            document.getElementById('cancelDebtEditBtn').classList.remove('hidden');
+        };
+
+        window.resetDebtForm = function() {
+            const t = document.getElementById('debtType').value;
+            document.getElementById('debtForm').reset();
+            document.getElementById('debtEditId').value = '';
+            document.getElementById('debtFormTitle').innerHTML = `<span class="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center text-sm"><i class="fa-solid fa-plus"></i></span><span>บันทึกรายการหนี้สิน</span>`;
+            document.getElementById('debtSubmitBtnText').textContent = 'บันทึกรายการหนี้';
+            document.getElementById('cancelDebtEditBtn').classList.add('hidden');
+            switchDebtType(t);
+        };
+
+        window.toggleDebtPaid = function(id) {
+            const d = debts.find(x => x.id === id);
+            if (!d) return;
+            d.paid = !d.paid;
+            saveDebts();
+            renderDebts();
+            showToast(d.paid ? 'เปลี่ยนสถานะเป็นชำระแล้ว' : 'เปลี่ยนสถานะเป็นค้างชำระ', 'success');
+        };
+
+        window.confirmDeleteDebt = function(id) {
+            const d = debts.find(x => x.id === id);
+            if (!d) return;
+            openModal('ลบรายการหนี้สิน', `ต้องการลบ "${d.title}" (${formatCurrency(d.amount)}) ใช่หรือไม่?`, () => {
+                debts = debts.filter(x => x.id !== id);
+                saveDebts();
+                if (document.getElementById('debtEditId').value === id) resetDebtForm();
+                renderDebts();
+                showToast('ลบรายการหนี้สินแล้ว', 'success');
+            });
+        };
+
+        window.setDebtStatusFilter = function(status) {
+            currentDebtStatusFilter = status;
+            const active = 'px-3 py-1.5 text-xs font-semibold rounded-lg bg-white text-slate-900 shadow-2xs cursor-pointer';
+            const inactive = 'px-3 py-1.5 text-xs font-semibold rounded-lg text-slate-500 hover:text-slate-900 cursor-pointer';
+            document.getElementById('filterDebtALL').className = status === 'ALL' ? active : inactive;
+            document.getElementById('filterDebtUnpaid').className = status === 'unpaid' ? active : inactive;
+            document.getElementById('filterDebtPaid').className = status === 'paid' ? active : inactive;
+            renderDebts();
+        };
+
+        function renderDebts() {
+            let oweTotal = 0, oweCnt = 0, owedTotal = 0, owedCnt = 0;
+            debts.forEach(d => {
+                if (!d.paid) {
+                    if (d.type === 'owe') { oweTotal += Number(d.amount) || 0; oweCnt++; }
+                    else { owedTotal += Number(d.amount) || 0; owedCnt++; }
+                }
+            });
+            const setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+            setText('statDebtOwe', formatCurrency(oweTotal));
+            setText('statDebtOweCount', `${oweCnt} รายการค้างจ่าย`);
+            setText('statDebtOwed', formatCurrency(owedTotal));
+            setText('statDebtOwedCount', `${owedCnt} รายการเงินเก็บ`);
+
+            const list = debts.filter(d => {
+                if (currentDebtStatusFilter === 'unpaid' && d.paid) return false;
+                if (currentDebtStatusFilter === 'paid' && !d.paid) return false;
+                return true;
+            }).sort((a, b) => (a.paid === b.paid) ? b.id.localeCompare(a.id) : (a.paid ? 1 : -1));
+
+            setText('debtBadgeCount', list.length);
+            const container = document.getElementById('debtListContainer');
+            const empty = document.getElementById('emptyDebtState');
+            if (!container || !empty) return;
+
+            if (list.length === 0) {
+                container.innerHTML = '';
+                empty.classList.remove('hidden');
+                return;
+            }
+            empty.classList.add('hidden');
+
+            container.innerHTML = list.map(d => {
+                const isOwe = d.type === 'owe';
+                return `
+                <div class="p-4 sm:px-6 hover:bg-slate-50/70 transition flex items-start justify-between gap-3 ${d.paid ? 'opacity-65' : ''}">
+                    <div class="flex items-start gap-3.5 min-w-0">
+                        <div class="w-10 h-10 rounded-2xl ${isOwe ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-600'} flex items-center justify-center shrink-0">
+                            <i class="fa-solid ${isOwe ? 'fa-arrow-up-right-from-square' : 'fa-piggy-bank'}"></i>
+                        </div>
+                        <div class="min-w-0">
+                            <div class="font-semibold text-sm text-slate-800 ${d.paid ? 'line-through text-slate-500' : ''} truncate">${escapeHtml(d.title)}</div>
+                            <div class="flex flex-wrap items-center gap-1.5 mt-1 text-[11px] text-slate-500">
+                                <span class="px-2 py-0.5 rounded-full ${isOwe ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700'}">${isOwe ? 'เราติดหนี้เขา' : 'เงินเก็บ'}</span>
+                                <span class="font-medium text-slate-700">${escapeHtml(d.person)}</span>
+                                ${d.dueDate ? `<span>• ครบกำหนด ${formatThaiDate(d.dueDate)}</span>` : ''}
+                                ${d.note ? `<span>• ${escapeHtml(d.note)}</span>` : ''}
+                            </div>
+                        </div>
+                    </div>
+                    <div class="flex flex-col items-end gap-1.5 shrink-0">
+                        <span class="font-num font-bold text-base ${isOwe ? 'text-rose-600' : 'text-emerald-600'}">${formatCurrency(d.amount)}</span>
+                        <div class="flex flex-wrap justify-end items-center gap-1.5">
+                            <button onclick="toggleDebtPaid('${d.id}')" class="px-2.5 py-1 rounded-lg text-xs font-medium ${d.paid ? 'text-amber-700 bg-amber-50 hover:bg-amber-100' : 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'} cursor-pointer">${d.paid ? 'ค้างชำระ' : 'จ่ายแล้ว'}</button>
+                            <button onclick="editDebt('${d.id}')" class="px-2.5 py-1 rounded-lg text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 cursor-pointer">แก้ไข</button>
+                            <button onclick="confirmDeleteDebt('${d.id}')" class="px-2.5 py-1 rounded-lg text-xs font-medium text-rose-600 bg-rose-50 hover:bg-rose-100 cursor-pointer">ลบ</button>
+                        </div>
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        window.switchType = function(type) {
+            const entryTypeEl = document.getElementById('entryType');
+            const tabE = document.getElementById('tabExpense');
+            const tabI = document.getElementById('tabIncome');
+            const catSelect = document.getElementById('entryCategory');
+            const btn = document.getElementById('submitBtn');
+            const txt = document.getElementById('submitBtnText');
+            const editIdEl = document.getElementById('editId');
+            if (!entryTypeEl || !tabE || !tabI || !catSelect || !btn || !txt || !editIdEl) return;
+
+            entryTypeEl.value = type;
+            const isEdit = editIdEl.value !== '';
+
+            catSelect.innerHTML = CATEGORIES[type].map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+            if (type === 'expense') {
+                tabE.className = 'py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer bg-white text-rose-600 shadow-sm';
+                tabI.className = 'py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer text-slate-500 hover:text-slate-800';
+                btn.className = 'w-full py-3.5 px-4 bg-gradient-to-r from-rose-500 to-pink-600 hover:from-rose-600 hover:to-pink-700 text-white font-semibold text-sm rounded-2xl shadow-lg shadow-rose-500/25 transition active:scale-[0.98] flex items-center justify-center gap-2 cursor-pointer mt-2';
+                txt.textContent = isEdit ? 'บันทึกการแก้ไขรายจ่าย' : 'บันทึกรายจ่าย';
+            } else {
+                tabI.className = 'py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer bg-white text-emerald-600 shadow-sm';
+                tabE.className = 'py-2.5 px-3 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer text-slate-500 hover:text-slate-800';
+                btn.className = 'w-full py-3.5 px-4 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white font-semibold text-sm rounded-2xl shadow-lg shadow-emerald-500/25 transition active:scale-[0.98] flex items-center justify-center gap-2 cursor-pointer mt-2';
+                txt.textContent = isEdit ? 'บันทึกการแก้ไขรายรับ' : 'บันทึกรายรับ';
+            }
+        };
+
+        window.handleFormSubmit = function(e) {
+            e.preventDefault();
+            const editId = document.getElementById('editId').value;
+            const type = document.getElementById('entryType').value;
+            const member = document.getElementById('entryMember').value.trim();
+            const date = document.getElementById('entryDate').value;
+            const amount = parseFloat(document.getElementById('entryAmount').value);
+            const category = document.getElementById('entryCategory').value;
+            const title = document.getElementById('entryTitle').value.trim();
+            const note = document.getElementById('entryNote').value.trim();
+
+            if (!member || !date || isNaN(amount) || amount <= 0 || !title) {
+                return showToast('กรุณากรอกข้อมูลให้ครบถ้วน', 'error');
+            }
+            const item = { id: editId || ('cb_' + Date.now()), type, member, date, amount, category, title, note };
+            localStorage.setItem(STORAGE_MEMBER_KEY, member);
+
+            if (editId) {
+                const idx = records.findIndex(r => r.id === editId);
+                if (idx !== -1) records[idx] = item;
+                showToast('แก้ไขรายการเรียบร้อยแล้ว', 'success');
+            } else {
+                records.push(item);
+                showToast('บันทึกรายการเรียบร้อยแล้ว', 'success');
+            }
+            saveData();
+            resetForm();
+            refreshApp();
+        };
+
+        window.editRecord = function(id) {
+            const item = records.find(r => r.id === id);
+            if (!item) return;
+            document.getElementById('editId').value = item.id;
+            switchType(item.type);
+            document.getElementById('entryMember').value = item.member;
+            document.getElementById('entryDate').value = item.date;
+            document.getElementById('entryAmount').value = item.amount;
+            document.getElementById('entryCategory').value = item.category;
+            document.getElementById('entryTitle').value = item.title;
+            document.getElementById('entryNote').value = item.note || '';
+            document.getElementById('formTitle').innerHTML = `<span class="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center text-sm"><i class="fa-solid fa-pen"></i></span><span>แก้ไขรายการ</span>`;
+            document.getElementById('cancelEditBtn').classList.remove('hidden');
+            scrollToEntryForm();
+        };
+
+        window.resetForm = function() {
+            const t = document.getElementById('entryType').value;
+            const m = document.getElementById('entryMember').value;
+            document.getElementById('cashbookForm').reset();
+            document.getElementById('editId').value = '';
+            document.getElementById('entryDate').value = getTodayISO();
+            document.getElementById('entryMember').value = m;
+            document.getElementById('formTitle').innerHTML = `<span class="w-8 h-8 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center text-sm"><i class="fa-solid fa-plus"></i></span><span>บันทึกรายการใหม่</span>`;
+            document.getElementById('cancelEditBtn').classList.add('hidden');
+            switchType(t);
+        };
+
+        window.refreshApp = function() {
+            populateYearFilter();
+            const filtered = getFilteredByPeriod();
+            updateSummary(filtered);
+            updateChart(filtered);
+            renderHistory();
+        };
+
+        function populateYearFilter() {
+            const sel = document.getElementById('filterYear');
+            if (!sel) return;
+            const prev = sel.value;
+            const years = new Set([String(new Date().getFullYear())]);
+            records.forEach(r => { if (r.date) years.add(r.date.substring(0, 4)); });
+            sel.innerHTML = '<option value="ALL">ทุกปี</option>' + Array.from(years).sort((a,b) => b.localeCompare(a)).map(y => `<option value="${y}">ปี ${parseInt(y)+543}</option>`).join('');
+            if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+        }
+
+        function getFilteredByPeriod() {
+            const yEl = document.getElementById('filterYear');
+            const mEl = document.getElementById('filterMonth');
+            const y = yEl ? yEl.value : 'ALL';
+            const m = mEl ? mEl.value : 'ALL';
+            return records.filter(r => {
+                if (!r.date) return false;
+                const [ry, rm] = r.date.split('-');
+                if (y !== 'ALL' && ry !== y) return false;
+                if (m !== 'ALL' && rm !== m) return false;
+                return true;
+            });
+        }
+
+        function updateSummary(list) {
+            let inc = 0, incCnt = 0, exp = 0, expCnt = 0;
+            const memberMap = {};
+            list.forEach(r => {
+                const amt = Number(r.amount) || 0;
+                if (r.type === 'income') { inc += amt; incCnt++; }
+                else { exp += amt; expCnt++; }
+                if (!memberMap[r.member]) memberMap[r.member] = { inc: 0, exp: 0 };
+                if (r.type === 'income') memberMap[r.member].inc += amt;
+                else memberMap[r.member].exp += amt;
+            });
+            const net = inc - exp;
+            const setText = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+            setText('statNetBalance', (net < 0 ? '-' : '') + formatCurrency(Math.abs(net)));
+            setText('statTotalCount', `รวมทั้งหมด ${list.length} รายการ`);
+            setText('statIncomeTotal', formatCurrency(inc));
+            setText('statIncomeCount', `${incCnt} รายการ`);
+            setText('statExpenseTotal', formatCurrency(exp));
+            setText('statExpenseCount', `${expCnt} รายการ`);
+            setText('statPeriodLabel', getPeriodLabel());
+
+            const grid = document.getElementById('memberSummaryGrid');
+            if (!grid) return;
+            const entries = Object.entries(memberMap);
+            grid.innerHTML = entries.length === 0
+                ? `<span class="text-xs text-slate-400">ยังไม่มีข้อมูลในช่วงเวลาที่เลือก</span>`
+                : entries.map(([name, v]) => `
+                    <div class="px-4 py-2.5 rounded-2xl bg-slate-50 border border-slate-200/80 text-xs">
+                        <div class="font-bold text-slate-800">${escapeHtml(name)}</div>
+                        <div class="mt-1 space-x-2 font-num">
+                            <span class="text-emerald-600">+${formatCurrency(v.inc)}</span>
+                            <span class="text-rose-600">-${formatCurrency(v.exp)}</span>
+                        </div>
+                    </div>`).join('');
+        }
+
+        function updateChart(list) {
+            const canvas = document.getElementById('expenseChart');
+            const empty = document.getElementById('emptyChartMessage');
+            if (!canvas || !empty) return;
+            const catMap = {};
+            list.filter(r => r.type === 'expense').forEach(r => {
+                catMap[r.category] = (catMap[r.category] || 0) + (Number(r.amount) || 0);
+            });
+            const labels = Object.keys(catMap);
+            const dataVals = Object.values(catMap);
+
+            if (labels.length === 0) {
+                canvas.classList.add('hidden'); empty.classList.remove('hidden');
+                if (chartInstance) { chartInstance.destroy(); chartInstance = null; }
+                return;
+            }
+            canvas.classList.remove('hidden'); empty.classList.add('hidden');
+            const colors = ['#f43f5e', '#f59e0b', '#0d9488', '#6366f1', '#3b82f6', '#8b5cf6', '#64748b'];
+            if (chartInstance) {
+                chartInstance.data.labels = labels;
+                chartInstance.data.datasets[0].data = dataVals;
+                chartInstance.update();
+            } else {
+                chartInstance = new Chart(canvas.getContext('2d'), {
+                    type: 'doughnut',
+                    data: { labels, datasets: [{ data: dataVals, backgroundColor: colors, borderWidth: 3, borderColor: '#fff' }] },
+                    options: { responsive: true, maintainAspectRatio: false, cutout: '65%', plugins: { legend: { position: 'bottom', labels: { font: { family: "'Prompt', sans-serif", size: 11 } } } } }
+                });
+            }
+        }
+
+        window.setTypeFilter = function(t) {
+            currentTypeFilter = t;
+            const active = 'px-3 py-1.5 text-xs font-semibold rounded-lg bg-white text-slate-900 shadow-2xs cursor-pointer';
+            const inactive = 'px-3 py-1.5 text-xs font-semibold rounded-lg text-slate-500 hover:text-slate-900 cursor-pointer';
+            document.getElementById('filterTypeALL').className = t === 'ALL' ? active : inactive;
+            document.getElementById('filterTypeIncome').className = t === 'income' ? active : inactive;
+            document.getElementById('filterTypeExpense').className = t === 'expense' ? active : inactive;
+            renderHistory();
+        };
+
+        window.renderHistory = function() {
+            const searchEl = document.getElementById('searchInput');
+            const badgeEl = document.getElementById('historyBadgeCount');
+            const container = document.getElementById('historyListContainer');
+            const empty = document.getElementById('emptyHistoryState');
+            if (!container || !empty) return;
+
+            const q = searchEl ? searchEl.value.trim().toLowerCase() : '';
+            const list = getFilteredByPeriod().filter(r => {
+                if (currentTypeFilter !== 'ALL' && r.type !== currentTypeFilter) return false;
+                if (q && ![r.title, r.category, r.member, r.note].join(' ').toLowerCase().includes(q)) return false;
+                return true;
+            }).sort((a,b) => a.date !== b.date ? b.date.localeCompare(a.date) : b.id.localeCompare(a.id));
+
+            if (badgeEl) badgeEl.textContent = list.length;
+            if (list.length === 0) { container.innerHTML = ''; empty.classList.remove('hidden'); return; }
+            empty.classList.add('hidden');
+
+            container.innerHTML = list.map(r => {
+                const isInc = r.type === 'income';
+                return `
+                <div class="p-4 sm:px-6 hover:bg-slate-50/70 transition flex items-start justify-between gap-3">
+                    <div class="flex items-start gap-3.5 min-w-0">
+                        <div class="w-10 h-10 rounded-2xl ${isInc ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'} flex items-center justify-center shrink-0">
+                            <i class="fa-solid ${isInc ? 'fa-arrow-trend-up' : 'fa-arrow-trend-down'}"></i>
+                        </div>
+                        <div class="min-w-0">
+                            <div class="font-semibold text-sm text-slate-800 truncate">${escapeHtml(r.title)}</div>
+                            <div class="flex flex-wrap items-center gap-1.5 mt-1 text-[11px] text-slate-500">
+                                <span>${formatThaiDate(r.date)}</span>
+                                <span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">${escapeHtml(r.category)}</span>
+                                <span class="px-2 py-0.5 rounded-full bg-teal-50 text-teal-700">${escapeHtml(r.member)}</span>
+                                ${r.note ? `<span>• ${escapeHtml(r.note)}</span>` : ''}
+                            </div>
+                        </div>
+                    </div>
+                    <div class="flex flex-col items-end gap-1.5 shrink-0">
+                        <span class="font-num font-bold text-base ${isInc ? 'text-emerald-600' : 'text-rose-600'}">${isInc ? '+' : '-'}${formatCurrency(r.amount)}</span>
+                        <div class="flex items-center gap-1.5">
+                            <button onclick="editRecord('${r.id}')" class="px-2.5 py-1 rounded-lg text-xs font-medium text-teal-700 bg-teal-50 hover:bg-teal-100 cursor-pointer">แก้ไข</button>
+                            <button onclick="confirmDelete('${r.id}')" class="px-2.5 py-1 rounded-lg text-xs font-medium text-rose-600 bg-rose-50 hover:bg-rose-100 cursor-pointer">ลบ</button>
+                        </div>
+                    </div>
+                </div>`;
+            }).join('');
+        };
+
+        window.confirmDelete = function(id) {
+            const item = records.find(r => r.id === id);
+            if (!item) return;
+            openModal('ลบรายการ', `ต้องการลบ "${item.title}" (${formatCurrency(item.amount)}) ใช่หรือไม่?`, () => {
+                records = records.filter(r => r.id !== id);
+                saveData();
+                if (document.getElementById('editId').value === id) resetForm();
+                refreshApp();
+                showToast('ลบรายการเรียบร้อย', 'success');
+            });
+        };
+
+        window.confirmClearAll = function() {
+            if (records.length === 0) return showToast('ไม่มีข้อมูลให้ล้าง', 'error');
+            openModal('ล้างข้อมูลทั้งหมด', `ต้องการลบข้อมูลทั้งหมด ${records.length} รายการใช่หรือไม่?`, () => {
+                records = []; saveData(); resetForm(); refreshApp(); showToast('ล้างข้อมูลทั้งหมดแล้ว', 'success');
+            });
+        };
+
+        window.seedSampleData = function() {
+            const today = getTodayISO();
+            const ym = today.substring(0, 7);
+            records = [
+                { id: 'cb_1', type: 'income', member: 'กองกลางบ้าน', date: `${ym}-01`, amount: 25000, category: 'เงินกองกลางบ้าน', title: 'เงินกองกลางประจำเดือน', note: 'โอนเข้าบัญชีบ้าน' },
+                { id: 'cb_2', type: 'expense', member: 'พ่อ', date: `${ym}-03`, amount: 1850, category: 'ค่าน้ำ-ค่าไฟ-เน็ต', title: 'ค่าไฟฟ้าประจำเดือน', note: 'จ่ายผ่านแอปธนาคาร' },
+                { id: 'cb_3', type: 'expense', member: 'แม่', date: `${ym}-05`, amount: 640, category: 'ค่าอาหาร / กับข้าว', title: 'ซื้อกับข้าวตลาดสด', note: 'เงินสด' },
+                { id: 'cb_4', type: 'expense', member: 'แฟน', date: `${ym}-07`, amount: 599, category: 'ค่าน้ำ-ค่าไฟ-เน็ต', title: 'ค่าอินเทอร์เน็ตบ้าน', note: '' }
+            ];
+            saveData(); refreshApp(); showToast('เติมข้อมูลตัวอย่าง 4 รายการแล้ว', 'success');
+        };
+
+        // --- Export ---
+        window.exportPDF = function() {
+            const list = getFilteredByPeriod().sort((a,b) => b.date.localeCompare(a.date));
+            if (list.length === 0) return showToast('ไม่มีข้อมูลสำหรับพิมพ์', 'error');
+            let inc = 0, exp = 0;
+            const rows = list.map(r => {
+                if (r.type === 'income') inc += Number(r.amount); else exp += Number(r.amount);
+                return `<tr>
+                    <td style="text-align:center;">${formatThaiDate(r.date)}</td>
+                    <td style="color:${r.type==='income'?'#047857':'#e11d48'}; font-weight:700;">${r.type==='income'?'รายรับ':'รายจ่าย'}</td>
+                    <td>${escapeHtml(r.category)}</td>
+                    <td>${escapeHtml(r.member)}</td>
+                    <td>${escapeHtml(r.title)} ${r.note?`(${escapeHtml(r.note)})`:''}</td>
+                    <td style="text-align:right; font-weight:600;">${r.type==='income'?'+':'-'}${Number(r.amount).toLocaleString('th-TH',{minimumFractionDigits:2})}</td>
+                </tr>`;
+            }).join('');
+            document.getElementById('printReportContainer').innerHTML = `
+                <h1 style="font-size:18pt; font-weight:700; margin-bottom:4px;">รายงานบัญชีรายรับ–รายจ่ายประจำบ้าน</h1>
+                <p style="font-size:9.5pt; color:#475569; margin-bottom:14px;">ช่วงเวลา: ${escapeHtml(getPeriodLabel())} • พิมพ์เมื่อ ${formatThaiDate(getTodayISO())}</p>
+                <table class="print-table">
+                    <thead><tr><th style="text-align:center;">วันที่</th><th>ประเภท</th><th>หมวดหมู่</th><th>ผู้บันทึก</th><th>รายละเอียด</th><th style="text-align:right;">จำนวนเงิน</th></tr></thead>
+                    <tbody>
+                        ${rows}
+                        <tr class="print-total-row"><td colspan="5">รวมรายรับ</td><td style="text-align:right; color:#047857;">+${inc.toLocaleString('th-TH',{minimumFractionDigits:2})}</td></tr>
+                        <tr class="print-total-row"><td colspan="5">รวมรายจ่าย</td><td style="text-align:right; color:#e11d48;">-${exp.toLocaleString('th-TH',{minimumFractionDigits:2})}</td></tr>
+                        <tr class="print-total-row"><td colspan="5">คงเหลือสุทธิ</td><td style="text-align:right;">${(inc-exp).toLocaleString('th-TH',{minimumFractionDigits:2})}</td></tr>
+                    </tbody>
+                </table>`;
+            window.print();
+        };
+
+        window.exportCSV = function() {
+            const list = getFilteredByPeriod().sort((a,b) => b.date.localeCompare(a.date));
+            if (list.length === 0) return showToast('ไม่มีข้อมูลสำหรับส่งออก', 'error');
+            const headers = ['วันที่', 'ประเภท', 'หมวดหมู่', 'ผู้บันทึก', 'รายการ', 'จำนวนเงิน', 'หมายเหตุ'];
+            const rows = list.map(r => [r.date, r.type==='income'?'รายรับ':'รายจ่าย', r.category, r.member, r.title, Number(r.amount).toFixed(2), r.note||''].map(v => `"${String(v).replace(/"/g,'""')}"`).join(','));
+            downloadBlob('\uFEFF' + [headers.join(','), ...rows].join('\n'), `family_cashbook_${getTodayISO()}.csv`, 'text/csv;charset=utf-8;');
+            showToast('ส่งออกไฟล์ CSV เรียบร้อยแล้ว', 'success');
+        };
+
+        window.exportJSON = function() { downloadBlob(JSON.stringify(records, null, 2), `family_cashbook_${getTodayISO()}.json`, 'application/json'); showToast('สำรองข้อมูลเรียบร้อย', 'success'); };
+        window.triggerImportJSON = function() { document.getElementById('jsonImportInput').click(); };
+        window.handleImportJSON = function(e) {
+            const file = e.target.files[0]; if (!file) return;
+            const reader = new FileReader();
+            reader.onload = ev => {
+                try {
+                    const parsed = JSON.parse(ev.target.result);
+                    if (!Array.isArray(parsed)) throw new Error();
+                    records = parsed; saveData(); refreshApp(); showToast('นำเข้าข้อมูลสำเร็จ', 'success');
+                } catch { showToast('ไฟล์ JSON ไม่ถูกต้อง', 'error'); }
+            };
+            reader.readAsText(file); e.target.value = '';
+        };
+
+        // --- Helpers ---
+        function downloadBlob(content, filename, type) {
+            const url = URL.createObjectURL(new Blob([content], { type }));
+            const a = document.createElement('a'); a.href = url; a.download = filename; a.click(); URL.revokeObjectURL(url);
+        }
+        window.toggleExportMenu = function() { document.getElementById('exportDropdown').classList.toggle('hidden'); };
+        window.setInput = function(id, val) { document.getElementById(id).value = val; };
+        window.scrollToEntryForm = function() { switchPage('entry'); document.getElementById('entryFormCard').scrollIntoView({ behavior: 'smooth' }); };
+        function openModal(title, msg, cb) {
+            document.getElementById('modalTitle').textContent = title;
+            document.getElementById('modalMessage').textContent = msg;
+            pendingConfirm = cb;
+            document.getElementById('modalConfirmBtn').onclick = () => { if (pendingConfirm) pendingConfirm(); closeConfirmModal(); };
+            document.getElementById('confirmModal').classList.remove('hidden');
+        }
+        window.closeConfirmModal = function() { document.getElementById('confirmModal').classList.add('hidden'); pendingConfirm = null; };
+        function showToast(msg, type = 'success') {
+            const c = document.getElementById('toastContainer');
+            const t = document.createElement('div');
+            t.className = `${type==='success'?'bg-slate-900':'bg-rose-600'} text-white px-4 py-2.5 rounded-2xl shadow-xl text-sm font-medium`;
+            t.textContent = msg; c.appendChild(t);
+            setTimeout(() => t.remove(), 2600);
+        }
+        function getPeriodLabel() {
+            const yEl = document.getElementById('filterYear');
+            const mEl = document.getElementById('filterMonth');
+            const y = yEl ? yEl.value : 'ALL';
+            const m = mEl ? mEl.value : 'ALL';
+            if (y !== 'ALL' && m !== 'ALL') return `${THAI_MONTHS[m]} ${parseInt(y)+543}`;
+            if (y !== 'ALL') return `ปี ${parseInt(y)+543}`;
+            if (m !== 'ALL') return `เดือน${THAI_MONTHS[m]}`;
+            return 'ทั้งหมด';
+        }
+        function getTodayISO() { const n = new Date(); return new Date(n - n.getTimezoneOffset()*60000).toISOString().split('T')[0]; }
+        function formatCurrency(n) { return '฿' + Number(n||0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+        function formatThaiDate(iso) { if (!iso) return '-'; const [y,m,d] = iso.split('-'); return `${parseInt(d)} ${THAI_SHORT[m]||m} ${parseInt(y)+543}`; }
+        function escapeHtml(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+    </script>
+</body>
+</html>
